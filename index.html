@@ -4196,6 +4196,7 @@ function drawArrowhead(ctx, fromX, fromY, toX, toY) {
 // DOWNLOAD TO DEVICE — PDF + Excel locally, no Drive, no email
 // =====================================================================
 async function downloadToDevice() {
+  if (!mudmapOkToSave()) return;   // v1.3
   showToast('⏳ Generating PDF...');
   try {
     const doc = await generatePDF(true);
@@ -4306,6 +4307,7 @@ async function uploadAndSend() {
     showToast(`⚠️ Please complete ${errors.length} required field${errors.length > 1 ? 's' : ''}`);
     return;
   }
+  if (!mudmapOkToSave()) return;   // v1.3
 
   const d = collectFormData();
   const baseName = ((d.generatedSiteName||d.siteName||d.customerName||'Draft').replace(/[^a-zA-Z0-9\s]/g,'').trim().replace(/\s+/g,'_'))+'.Audit';
@@ -5051,6 +5053,7 @@ function stampDraftWatermark(doc) {
 async function saveDraft() {
   const clientId = new URLSearchParams(window.location.search).get('client');
   if (!clientId) { showToast('⚠️ No client loaded — cannot save draft'); return; }
+  if (!mudmapOkToSave()) return;   // v1.3
   showToast('💾 Saving draft...');
   try {
     await getDriveToken();
@@ -5554,9 +5557,18 @@ function initMudmap() {
   const canvas = document.getElementById('mudmapCanvas');
   const ctx = canvas.getContext('2d');
 
+  // v1.3: every window resize (phone address bar, keyboard) used to re-size the satellite
+  // canvas, which blanks it. Now nothing happens unless the map's width really changed, and
+  // then a loaded satellite is stretched with the drawing instead of being wiped.
   function resizeCanvas() {
+    const newW = wrap.offsetWidth;
+    if (mudmapSizedW && (!newW || newW === mudmapSizedW)) return;
     const h = document.getElementById('mudmapWrap')?.offsetWidth || 400;
-    const imgData = canvas.toDataURL();
+    const ratio = mudmapSizedW ? newW / mudmapSizedW : 1;
+    mudmapSizedW = newW;
+    const drawn = document.createElement('canvas');
+    drawn.width = canvas.width; drawn.height = canvas.height;
+    if (drawn.width && drawn.height) drawn.getContext('2d').drawImage(canvas, 0, 0);
     canvas.width = wrap.offsetWidth * window.devicePixelRatio;
     canvas.height = h * window.devicePixelRatio;
     canvas.style.height = h + 'px';
@@ -5564,12 +5576,15 @@ function initMudmap() {
     document.getElementById('mudmapPlaceholder').style.height = h + 'px';
     // Also resize tile canvas
     const tc = document.getElementById('mudmapTileCanvas');
-    if (tc) { tc.width = wrap.offsetWidth * window.devicePixelRatio; tc.height = h * window.devicePixelRatio; tc.style.height = h + 'px'; }
+    if (tc && mudmapHasMap) {
+      ['width', 'height', 'left', 'top'].forEach(k => { tc.style[k] = (parseFloat(tc.style[k]) || 0) * ratio + 'px'; });
+      tileOffsetX *= ratio; tileOffsetY *= ratio; mudmapScale *= ratio;
+      tc.style.transform = tileOffsetX || tileOffsetY ? `translate(${tileOffsetX}px, ${tileOffsetY}px)` : '';
+      if (arrowFirstTap) arrowFirstTap = { x: arrowFirstTap.x * ratio, y: arrowFirstTap.y * ratio };
+    } else if (tc) { tc.width = wrap.offsetWidth * window.devicePixelRatio; tc.height = h * window.devicePixelRatio; tc.style.height = h + 'px'; }
     ctx.scale(window.devicePixelRatio, window.devicePixelRatio);
     // Restore drawing after resize
-    const img = new Image();
-    img.onload = () => ctx.drawImage(img, 0, 0, wrap.offsetWidth, h);
-    img.src = imgData;
+    if (drawn.width && drawn.height) ctx.drawImage(drawn, 0, 0, wrap.offsetWidth, h);
   }
   resizeCanvas();
   window.addEventListener('resize', () => {
@@ -5763,6 +5778,9 @@ let mudmapTileData = null;
 let mudmapTileW = 0, mudmapTileH = 0;
 let tileOffsetX = 0, tileOffsetY = 0;
 let mudmapCurrentLat = null, mudmapCurrentLon = null, mudmapCurrentZoom = 19;
+let mudmapHasMap = false;   // v1.3: a satellite view or a recalled map picture is on the tile canvas
+let mudmapScale = 1;        // v1.3: how far the satellite has been stretched by a width change since it was loaded
+let mudmapSizedW = 0;       // v1.3: map width the canvases were last sized for (0 = card not shown yet)
 
 function refillMudmapTiles() {
   if (mudmapCurrentLat === null) return;
@@ -5800,8 +5818,8 @@ function refillMudmapTiles() {
   const centre = latLonToTileFloat(mudmapCurrentLat, mudmapCurrentLon, zoom);
   // tileOffsetX/Y are CSS pixels (logical). Convert to tile units.
   // The tile canvas is scaled by devicePixelRatio internally but tileSize is 256 CSS px.
-  const dTileX = -tileOffsetX / tileSize;
-  const dTileY = -tileOffsetY / tileSize;
+  const dTileX = -tileOffsetX / (tileSize * mudmapScale);
+  const dTileY = -tileOffsetY / (tileSize * mudmapScale);
   const newCentre = tileFloatToLatLon(centre.x + dTileX, centre.y + dTileY, zoom);
 
   // Save drawing layer before reload
@@ -5890,6 +5908,8 @@ function resetMudmapFull() {
   tileOffsetX = 0;
   tileOffsetY = 0;
   mudmapCurrentZoom = 17;
+  mudmapHasMap = false;
+  mudmapScale = 1;
 
   // Show placeholder
   const placeholder = document.getElementById('mudmapPlaceholder');
@@ -5925,6 +5945,9 @@ function restoreMudmapSnapshot(dataUrl) {
   tc.height = h;
   tc.style.width = w + 'px';
   tc.style.height = h + 'px';
+  mudmapHasMap = true;
+  mudmapScale = 1;
+  mudmapSizedW = w;
 
   const tctx = tc.getContext('2d');
   const img = new Image();
@@ -5969,7 +5992,8 @@ function loadMudmapSatellite() {
     const lng = parseFloat(coordMatch[2]);
     if (lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180) {
       const w = document.getElementById('mudmapWrap').offsetWidth;
-      renderOSMTile(lat, lng, 19, w, w);
+      mudmapScale = 1;   // v1.3: a fresh load starts unstretched
+          renderOSMTile(lat, lng, 19, w, w);
       showToast('📍 Centred on pasted coordinates');
       return;
     }
@@ -5985,6 +6009,7 @@ function loadMudmapSatellite() {
         if (status === 'OK' && results && results.length > 0) {
           const loc = results[0].geometry.location;
           const w = document.getElementById('mudmapWrap').offsetWidth;
+          mudmapScale = 1;   // v1.3: a fresh load starts unstretched
           renderOSMTile(loc.lat(), loc.lng(), 19, w, w);
         } else {
           tryNominatim();
@@ -6002,6 +6027,7 @@ function loadMudmapSatellite() {
       .then(nd => {
         if (nd && nd[0]) {
           const w = document.getElementById('mudmapWrap').offsetWidth;
+          mudmapScale = 1;   // v1.3: a fresh load starts unstretched
           renderOSMTile(parseFloat(nd[0].lat), parseFloat(nd[0].lon), 19, w, w);
         } else {
           showToast('⚠️ Address not found — draw map manually');
@@ -6039,15 +6065,16 @@ function renderOSMTile(lat, lon, zoom, w, h) {
 
   // Load a 7×7 tile grid — gives ~3 tiles of pan room in each direction
   const PAD = 6;
-  const tilesX = Math.ceil(w / tileSize) + PAD * 2;
-  const tilesY = Math.ceil(h / tileSize) + PAD * 2;
+  const viewW = w / mudmapScale, viewH = h / mudmapScale;   // v1.3: keeps the scale after a rotate, so drawings still line up
+  const tilesX = Math.ceil(viewW / tileSize) + PAD * 2;
+  const tilesY = Math.ceil(viewH / tileSize) + PAD * 2;
   const totalW = tilesX * tileSize;
   const totalH = tilesY * tileSize;
 
   // The tile canvas is larger than the viewport
   // Centre it so the target location sits in the middle of the view
-  const offsetLeft = -Math.floor((totalW - w) / 2);
-  const offsetTop  = -Math.floor((totalH - h) / 2);
+  const offsetLeft = -Math.floor((totalW - viewW) / 2) * mudmapScale;
+  const offsetTop  = -Math.floor((totalH - viewH) / 2) * mudmapScale;
 
   wrap.style.height = h + 'px';
   placeholder.style.display = 'none';
@@ -6055,8 +6082,10 @@ function renderOSMTile(lat, lon, zoom, w, h) {
   // Size tile canvas to full grid
   tc.width  = totalW;
   tc.height = totalH;
-  tc.style.width  = totalW + 'px';
-  tc.style.height = totalH + 'px';
+  tc.style.width  = totalW * mudmapScale + 'px';
+  tc.style.height = totalH * mudmapScale + 'px';
+  mudmapHasMap = true;
+  mudmapSizedW = w;
   // Position it centred behind the viewport window
   tc.style.position = 'absolute';
   tc.style.left = offsetLeft + 'px';
@@ -6113,7 +6142,28 @@ function renderOSMTile(lat, lon, zoom, w, h) {
 }
 
 
-function getMudmapDataUrl() {
+// v1.3: true to carry on. Asks first if something is drawn on the mud map but the
+// satellite behind it is blank (wiped, never loaded, or a recalled map saved that way).
+function mudmapOkToSave() {
+  try {
+    const map = getMudmapDataUrl(true);
+    if (!map) return true;
+    const n = 120, c = document.createElement('canvas');
+    c.width = c.height = n;
+    const cx = c.getContext('2d');
+    cx.drawImage(map, 0, 0, n, n);
+    const px = cx.getImageData(0, 0, n, n).data;
+    let empty = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      const is = (r, g, b) => Math.abs(px[i] - r) < 7 && Math.abs(px[i + 1] - g) < 7 && Math.abs(px[i + 2] - b) < 7;
+      if (is(0x1a, 0x1a, 0x2e) || is(0x2a, 0x2a, 0x2a)) empty++;   // no satellite, or tiles that didn't load
+    }
+    if (empty < n * n * 0.6 || empty === n * n) return true;   // satellite is there, or nothing drawn at all
+  } catch (e) { return true; }   // never block a save because the check failed
+  return confirm('The mud map has drawings but no satellite picture behind them.\n\nOK = save it like this\nCancel = go back and load the satellite again');
+}
+
+function getMudmapDataUrl(asCanvas) {
   const drawCanvas = document.getElementById('mudmapCanvas');
   const tileCanvas = document.getElementById('mudmapTileCanvas');
 
@@ -6170,7 +6220,7 @@ function getMudmapDataUrl() {
     0, 0, drawCanvas.width, drawCanvas.height,
     0, 0, w, h);
 
-  return out.toDataURL('image/jpeg', 0.9);
+  return asCanvas === true ? out : out.toDataURL('image/jpeg', 0.9);
 }
 
 
